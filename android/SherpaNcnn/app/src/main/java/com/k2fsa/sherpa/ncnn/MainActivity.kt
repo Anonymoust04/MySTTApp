@@ -17,12 +17,17 @@ import android.widget.Button
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
+import com.google.firebase.crashlytics.buildtools.reloc.com.google.common.io.ByteStreams.toByteArray
 import com.google.firebase.crashlytics.buildtools.reloc.org.apache.commons.io.output.ByteArrayOutputStream
 import com.rokid.demoapp.SherpaNcnnAsr
 import com.k2fsa.sherpa.ncnn.OfflineRecognizer
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.ShortBuffer
 import kotlin.concurrent.thread
+import kotlin.math.min
 
 private const val TAG = "sherpa-ncnn"
 private const val REQUEST_RECORD_AUDIO_PERMISSION = 200
@@ -53,6 +58,14 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile
     private var isRecording: Boolean = false
+
+    private val sampleRate = 16000
+
+    private val bufferStream = ByteArrayOutputStream()
+    private var lastVoiceTime = 0L
+    private val silenceThreshold = 200     // amplitude threshold
+    private val silenceDurationMs = 800    // endpointing time
+
 
     override fun onRequestPermissionsResult(
         requestCode: Int,
@@ -106,6 +119,7 @@ class MainActivity : AppCompatActivity() {
                 Log.e(TAG, "Failed to initialize microphone")
                 return
             }
+
             Log.i(TAG, "state: ${audioRecord?.state}")
             audioRecord!!.startRecording()
             recordButton.setText(R.string.stop)
@@ -115,25 +129,25 @@ class MainActivity : AppCompatActivity() {
             idx = 0
 
 //            recordingThread = thread(true) {
-            processSamples()
+//                processSamples()
 //            }
+            Thread { processSamples() }.start()
 
             Log.i(TAG, "Started recording")
         } else {
+            onEndpointDetected()
             isRecording = false
-            audioRecord!!.stop()
-            audioRecord!!.release()
+            audioRecord?.stop()
+            audioRecord?.release()
             audioRecord = null
-            recordButton.setText(R.string.start)
-            isRecording = false
-            recordingThread?.join()
+            recordButton.setText(R.string.start)  // Reset button text on stop
 
             // Now it is safe:
-//            model.reset(true)
             Log.i(TAG, "Stopped recording")
         }
     }
 
+    // 1️⃣ Load MP4 from assets
     fun loadMp4FromAssets(context: Context, assetName: String): File {
         val tempFile = File(context.cacheDir, assetName)
         context.assets.open(assetName).use { input ->
@@ -144,135 +158,206 @@ class MainActivity : AppCompatActivity() {
         return tempFile
     }
 
-    fun mp4ToPCMByteArray(mp4File: File): ByteArray {
-        val extractor = MediaExtractor()
-        extractor.setDataSource(mp4File.absolutePath)   // FIXED (File path)
-
-        // Find the audio track
-        var audioTrackIndex = -1
+    // 2️⃣ Decode MP4 audio → PCM16 little-endian
+    fun decodeMp4ToPCM16(mp4File: File): Triple<ByteArray, Int, Int> {
+        val extractor = MediaExtractor().apply { setDataSource(mp4File.absolutePath) }
+        var trackIndex = -1
         for (i in 0 until extractor.trackCount) {
-            val format = extractor.getTrackFormat(i)
-            val mime = format.getString(MediaFormat.KEY_MIME)
-            if (mime != null && mime.startsWith("audio/")) {
-                audioTrackIndex = i
-                break
-            }
+            val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)
+            if (mime?.startsWith("audio/") == true) { trackIndex = i; break }
+        }
+        require(trackIndex >= 0) { "No audio track found" }
+
+        extractor.selectTrack(trackIndex)
+        val format = extractor.getTrackFormat(trackIndex)
+        val codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!).apply {
+            configure(format, null, null, 0)
+            start()
         }
 
-        if (audioTrackIndex < 0) {
-            throw IllegalArgumentException("No audio track found in MP4 file")
-        }
-
-        extractor.selectTrack(audioTrackIndex)
-        val format = extractor.getTrackFormat(audioTrackIndex)
-        val mime = format.getString(MediaFormat.KEY_MIME)!!
-
-        // Decode AAC → PCM
-        val codec = MediaCodec.createDecoderByType(mime)
-        codec.configure(format, null, null, 0)
-        codec.start()
-
-        val pcmOutput = ByteArrayOutputStream()
         val bufferInfo = MediaCodec.BufferInfo()
+        val outStream = java.io.ByteArrayOutputStream()
+        val inputRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+        val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
 
-        var sawInputEOS = false
-        var sawOutputEOS = false
-
-        while (!sawOutputEOS) {
-            if (!sawInputEOS) {
-                val inputBufferIndex = codec.dequeueInputBuffer(10000)
-                if (inputBufferIndex >= 0) {
-                    val inputBuffer = codec.getInputBuffer(inputBufferIndex)!!
-                    val sampleSize = extractor.readSampleData(inputBuffer, 0)
-
-                    if (sampleSize < 0) {
-                        codec.queueInputBuffer(
-                            inputBufferIndex,
-                            0,
-                            0,
-                            0L,
-                            MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                        )
-                        sawInputEOS = true
-                    } else {
-                        codec.queueInputBuffer(
-                            inputBufferIndex,
-                            0,
-                            sampleSize,
-                            extractor.sampleTime,
-                            0
-                        )
-                        extractor.advance()
-                    }
+        var inputDone = false
+        var outputDone = false
+        while (!outputDone) {
+            if (!inputDone) {
+                val idx = codec.dequeueInputBuffer(10000)
+                if (idx >= 0) {
+                    val buffer = codec.getInputBuffer(idx)!!
+                    val sampleSize = extractor.readSampleData(buffer, 0)
+                    codec.queueInputBuffer(
+                        idx, 0, if (sampleSize < 0) 0 else sampleSize,
+                        if (sampleSize < 0) 0L else extractor.sampleTime,
+                        if (sampleSize < 0) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
+                    )
+                    if (sampleSize < 0) inputDone = true else extractor.advance()
                 }
             }
 
-            val outputBufferIndex = codec.dequeueOutputBuffer(bufferInfo, 10000)
+            val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10000)
             when {
-                outputBufferIndex >= 0 -> {
-                    val outputBuffer = codec.getOutputBuffer(outputBufferIndex)!!
-                    val chunk = ByteArray(bufferInfo.size)
-                    outputBuffer.get(chunk)
-                    pcmOutput.write(chunk)
-                    outputBuffer.clear()
-
-                    codec.releaseOutputBuffer(outputBufferIndex, false)
-
-                    if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
-                        sawOutputEOS = true
+                outIdx >= 0 -> {
+                    val chunk = ByteArray(bufferInfo.size).apply {
+                        codec.getOutputBuffer(outIdx)!!.get(this)
                     }
+                    outStream.write(chunk)
+                    codec.releaseOutputBuffer(outIdx, false)
+                    if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
                 }
-
-                outputBufferIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    // Format changed (PCM format)
-                }
+                outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {}
             }
         }
 
-        codec.stop()
-        codec.release()
-        extractor.release()
-
-        return pcmOutput.toByteArray()
+        codec.stop(); codec.release(); extractor.release()
+        return Triple(outStream.toByteArray(), inputRate, channels)
     }
 
+    fun toShortArray(pcm: ByteArray): ShortArray {
+        val buffer = ByteBuffer.wrap(pcm)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .asShortBuffer()
+
+        val shorts = ShortArray(buffer.remaining())
+        buffer.get(shorts)
+        return shorts
+    }
+
+    private fun ShortArrayToByteArray(samples: ShortArray, count: Int): ByteArray {
+        val output = ByteArray(count * 2)
+        var i = 0
+        for (s in samples.take(count)) {
+            output[i++] = (s.toInt() and 0xFF).toByte()
+            output[i++] = ((s.toInt() shr 8) and 0xFF).toByte()
+        }
+        return output
+    }
+
+
+    fun resampleTo16kHzHighQuality(inputPCM16: ShortArray, inputRate: Int): ShortArray {
+        val inputBuffer = ShortBuffer.wrap(inputPCM16)
+
+        val ratio = 16000f / inputRate
+        val outputLength = (inputPCM16.size * ratio).toInt()
+        val output = ShortArray(outputLength)
+
+        for (i in 0 until outputLength) {
+            val srcPos = i / ratio
+            val i1 = srcPos.toInt()
+            val i2 = min(i1 + 1, inputPCM16.size - 1)
+            val fraction = srcPos - i1
+            output[i] = ((inputPCM16[i1] * (1 - fraction) +
+                    inputPCM16[i2] * (fraction)).toInt()).toShort()
+        }
+
+        return output
+    }
+
+    fun normalizePCM(shorts: ShortArray, targetRms: Int = 5000): ShortArray {
+        val rms = kotlin.math.sqrt(shorts.map { it * it }.average())
+        val gain = targetRms / rms
+
+        return ShortArray(shorts.size) { i ->
+            (shorts[i] * gain).toInt().coerceIn(-32768, 32767).toShort()
+        }
+    }
+
+    fun noiseGate(data: ShortArray, threshold: Int = 500): ShortArray {
+        return data.map { if (kotlin.math.abs(it.toInt()) < threshold) 0 else it }.toShortArray()
+    }
+
+    private fun onEndpointDetected() {
+        val pcmData: ByteArray
+        synchronized(bufferStream) {
+            pcmData = bufferStream.toByteArray()
+            bufferStream.reset()
+        }
+
+        if (pcmData.isNotEmpty()) {
+            val text = sherpaAsr?.recognize(pcmData)
+            runOnUiThread {
+                textView.text = "You said:\n$text"
+            }
+        }
+
+        lastVoiceTime = System.currentTimeMillis()
+    }
+
+//    fun transcribeMp4() {
+//        // 1. Copy to cache
+//        val mp4File = loadMp4FromAssets(this, "sample_audio.mp4")
+////
+////        // 2. Decode MP4 → PCM
+////        val (pcmData, sampleRate, channels) = decodeMp4ToPCM16(mp4File)
+////
+////        val sample = convertToSherpaPCM16(pcmData, sampleRate, channels)
+////
+//        val (pcm, rate, channels) = decodeMp4ToPCM16(mp4File)
+//
+//        // convert to mono
+//        val mono = toMono(pcm, channels)
+//
+//        // convert to ShortArray
+//        val shortPCM = toShortArray(mono)
+//
+//        // noise reduction
+//        val reduced = noiseGate(shortPCM)
+//
+//        // resample with HQ method
+//        val resampled = resampleTo16kHzHighQuality(reduced, rate)
+//
+//        // normalize
+//        val normalized = normalizePCM(resampled)
+//
+//        // convert back to ByteArray
+//        val bytes = toByteArray(normalized)
+//
+////        Log.d("PCM", "Voice present = ${hasVoice(pcmData)}")
+//
+//        Log.d("PCM", "Sherpa ASR = ${sherpaAsr}")
+//
+//        Log.d("PCM", "Recogniser Present = ${sherpaAsr?.isAvailable()}")
+//
+//        val text = sherpaAsr?.recognize(bytes)
+//
+//        // 4. Cleanup
+//        sherpaAsr?.cleanup()
+//
+//        runOnUiThread {
+//            textView.text = "Result:\n$text"
+//        }
+//    }
+
+
     private fun processSamples() {
+
         val interval = 0.1
         val bufferSize = (interval * sampleRateInHz).toInt()
         val buffer = ShortArray(bufferSize)
 
         while (isRecording) {
-            val ret = audioRecord?.read(buffer, 0, buffer.size)
-            if (ret != null && ret > 0) {
-                var text: String? = ""
+            val read = audioRecord?.read(buffer, 0, buffer.size) ?: 0
+            if (read <= 0) continue
 
-                val mp4File = loadMp4FromAssets(this, "sample_audio.mp4")
-                val samples = mp4ToPCMByteArray(mp4File)
-
-                text = sherpaAsr?.recognize(samples)
-
-                var displayText = lastText
-
-                if (text != null && text.isNotBlank()) {
-                    displayText = "${lastText}\n${idx}: $text"
-                }
-
-//                val isEndpoint = model.isEndpoint()
-//                if (isEndpoint) {
-//                    if (text != null && text.isNotBlank()) {
-//                        lastText = displayText
-//                        idx++
-//                    }
-//                    sherpaAsr?.cleanup()// Safe: because decoding loop above is completed
-//                }
-
-                sherpaAsr?.cleanup()// Safe: because decoding loop above is completed
-
-                runOnUiThread {
-                    textView.text = "Testing Sherpa NCNN\n$displayText"
-                }
+            val bytes = ShortArrayToByteArray(buffer, read)
+            synchronized(bufferStream) {
+                bufferStream.write(bytes)
             }
+
+            val hasVoice = buffer.take(read).any { kotlin.math.abs(it.toInt()) > silenceThreshold }
+            if (hasVoice) lastVoiceTime = System.currentTimeMillis()
+
+//            val elapsed = System.currentTimeMillis() - lastVoiceTime
+//            if (elapsed > silenceDurationMs) {
+//                onEndpointDetected()
+//            }
         }
+
+        // Remove cleanup here!
+
+        // if (isRecording) transcribeMp4()
     }
 
     private fun initMicrophone(): Boolean {
@@ -336,7 +421,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
-        private const val SHERPA_MODEL_DIR = "sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09"
+        private const val SHERPA_MODEL_DIR = "sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-float32-2025-09-09"
     }
 
 //        val featConfig = getFeatureExtractorConfig(

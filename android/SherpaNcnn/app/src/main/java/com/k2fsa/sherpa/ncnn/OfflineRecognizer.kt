@@ -83,7 +83,6 @@ class OfflineRecognizer(
 ) {
     private var ptr: Long
 
-
     init {
         ptr = if (assetManager != null) {
             newFromAsset(assetManager, config)

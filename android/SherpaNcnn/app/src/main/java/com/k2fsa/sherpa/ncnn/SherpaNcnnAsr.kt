@@ -35,21 +35,22 @@ class SherpaNcnnAsr {
             return false
         }
 
+        try {
+            System.loadLibrary("sherpa-ncnn-jni")
+            Log.d(tag, "Native lib loaded successfully")
+        } catch (err: UnsatisfiedLinkError) {
+            Log.e(tag, "Native lib failed: ${err.message}")
+        }
+
         val assetManager = context.assets
 
         cleanup()
 
         return try {
             val config = buildRecognizerConfig(modelPath, language)
-            recognizer = OfflineRecognizer(assetManager, config)
-            Log.i(
-                tag,
-                "Sherpa NCNN ready | model=$modelPath | language=$language | sr=$DEFAULT_SAMPLE_RATE",
-            )
+            recognizer = OfflineRecognizer(assetManager, config)  // safe now
+            Log.i(tag, "Sherpa NCNN ready | model=$modelPath | language=$language")
             true
-        } catch (err: UnsatisfiedLinkError) {
-            Log.e(tag, "libsherpa-ncnn-jni missing OfflineRecognizer symbols: ${err.message}", err)
-            false
         } catch (err: Exception) {
             Log.e(tag, "Failed to initialize Sherpa NCNN: ${err.message}", err)
             false
@@ -77,13 +78,13 @@ class SherpaNcnnAsr {
             stream.acceptWaveform(samples, DEFAULT_SAMPLE_RATE)
             localRecognizer.decode(stream)
             val result = localRecognizer.getResult(stream)
+            Log.d("PCM", "Voice present = ${result}")
             result.text.takeIf { it.isNotBlank() }?.also {
                 Log.d(
                     tag,
                     "Sherpa transcription (lang=${result.lang}, emotion=${result.emotion}, event=${result.event}): $it",
                 )
             }
-            result.text
         } catch (err: Exception) {
             Log.e(tag, "Sherpa decode failed: ${err.message}", err)
             null
