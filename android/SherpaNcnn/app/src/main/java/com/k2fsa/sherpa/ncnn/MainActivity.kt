@@ -55,6 +55,7 @@ class MainActivity : AppCompatActivity() {
     private val audioFormat = AudioFormat.ENCODING_PCM_16BIT
     private var idx: Int = 0
     private var lastText: String = ""
+    private var overallText = ""
 
     @Volatile
     private var isRecording: Boolean = false
@@ -63,8 +64,8 @@ class MainActivity : AppCompatActivity() {
 
     private val bufferStream = ByteArrayOutputStream()
     private var lastVoiceTime = 0L
-    private val silenceThreshold = 200     // amplitude threshold
-    private val silenceDurationMs = 800    // endpointing time
+    private val silenceThreshold = 950     // amplitude threshold
+    private val silenceDurationMs = 80    // endpointing time
 
 
     override fun onRequestPermissionsResult(
@@ -124,6 +125,7 @@ class MainActivity : AppCompatActivity() {
             audioRecord!!.startRecording()
             recordButton.setText(R.string.stop)
             isRecording = true
+            overallText = ""
             textView.text = ""
             lastText = ""
             idx = 0
@@ -135,7 +137,7 @@ class MainActivity : AppCompatActivity() {
 
             Log.i(TAG, "Started recording")
         } else {
-            onEndpointDetected()
+//            onEndpointDetected()
             isRecording = false
             audioRecord?.stop()
             audioRecord?.release()
@@ -277,8 +279,9 @@ class MainActivity : AppCompatActivity() {
 
         if (pcmData.isNotEmpty()) {
             val text = sherpaAsr?.recognize(pcmData)
+            if (text != null && text != "嗯") overallText += "$text "
             runOnUiThread {
-                textView.text = "You said:\n$text"
+                textView.text = "You said:\n$overallText"
             }
         }
 
@@ -346,13 +349,23 @@ class MainActivity : AppCompatActivity() {
                 bufferStream.write(bytes)
             }
 
-            val hasVoice = buffer.take(read).any { kotlin.math.abs(it.toInt()) > silenceThreshold }
-            if (hasVoice) lastVoiceTime = System.currentTimeMillis()
 
-//            val elapsed = System.currentTimeMillis() - lastVoiceTime
-//            if (elapsed > silenceDurationMs) {
-//                onEndpointDetected()
-//            }
+            Log.d("PCM", "Buffer = ${buffer.take(read)}")
+            val hasVoice = buffer.take(read).any { kotlin.math.abs(it.toInt()) > silenceThreshold }
+            Log.d("PCM", "Has Voice = $hasVoice")
+            if (hasVoice) {
+                lastVoiceTime = System.currentTimeMillis()
+                Log.d("PCM", "Last Voice Time = ${System.currentTimeMillis()}")
+            }
+
+            val elapsed = System.currentTimeMillis() - lastVoiceTime
+
+            Log.d("PCM", "Elapsed Time = $elapsed Silence Duration = $silenceDurationMs")
+
+            if (elapsed > silenceDurationMs) {
+                onEndpointDetected()
+            }
+//            onEndpointDetected()
         }
 
         // Remove cleanup here!
